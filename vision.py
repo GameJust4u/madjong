@@ -172,6 +172,38 @@ def reload_templates():
     _TPL_CACHE["items"] = None
 
 
+_SCALE_CACHE = {}
+
+
+def _scale_variants(name, tg, tm, w, h):
+    """Шаблон -> варианты масштаба под вырезку w×h (с кешем).
+
+    Шаблоны сняты вместе с 3D-боковиной (выше плитки), поэтому
+    масштабируем по ширине с сохранением пропорций и даём матчеру
+    выбрать лучший вертикальный срез.
+    """
+    key = (name, int(w), int(h))
+    hit = _SCALE_CACHE.get(key)
+    if hit is not None:
+        return hit
+    th = max(h, int(round(tg.shape[0] * float(w) / tg.shape[1])))
+    t = cv2.resize(tg, (w, th), interpolation=cv2.INTER_AREA)
+    m = cv2.resize(tm, (w, th), interpolation=cv2.INTER_NEAREST)
+    m = cv2.erode(m, np.ones((5, 5), np.uint8))   # кант из сравнения прочь
+    sel = m > 0
+    if int(sel.sum()) < 40:
+        sel = np.ones((th, w), bool)
+    variants = []
+    step = 1 if th <= h + 3 else 2
+    for dy in range(0, th - h + 1, step):
+        variants.append((t[dy:dy + h], sel[dy:dy + h]))
+    if not variants:
+        variants = [(cv2.resize(tg, (w, h), interpolation=cv2.INTER_AREA),
+                     np.ones((h, w), bool))]
+    _SCALE_CACHE[key] = variants
+    return variants
+
+
 def _match_bbox(frame, x, y, w, h, tpls):
     """Сравнение вырезки (рамка тела плитки) со всеми шаблонами.
 
@@ -184,17 +216,12 @@ def _match_bbox(frame, x, y, w, h, tpls):
     g = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
     best_name, best_v, second = "?", -1.0, -1.0
     for (name, tg, tm) in tpls:
-        t = cv2.resize(tg, (w, h), interpolation=cv2.INTER_AREA)
-        m = cv2.resize(tm, (w, h), interpolation=cv2.INTER_NEAREST)
-        m = cv2.erode(m, np.ones((5, 5), np.uint8))   # кант из сравнения прочь
-        sel = m > 0
-        if int(sel.sum()) < 40:
-            sel = np.ones((h, w), bool)
-        v = _ncc_masked(t, g, sel)
-        if v > best_v:
-            second, best_v, best_name = best_v, v, name
-        elif v > second:
-            second = v
+        for (t, sel) in _scale_variants(name, tg, tm, w, h):
+            v = _ncc_masked(t, g, sel)
+            if v > best_v:
+                second, best_v, best_name = best_v, v, name
+            elif v > second:
+                second = v
     margin = best_v - second if second >= 0 else 1.0
     ok = best_v >= SCORE_FULL or (best_v >= SCORE_SOFT and margin >= MARGIN_SOFT)
     return (best_name if ok else "?"), round(best_v, 3), round(margin, 3)

@@ -116,17 +116,53 @@ def _masked_ncc(a, b, m):
     return float(np.clip((a0 * b0).sum() / d, -1.0, 1.0))
 
 
+_MATCH_CACHE = {}
+SELF_CHECK = 0.90  # шаблон обязан совпасть со своим источником
+
+
+def _scale_var(name, tbgr, tmask, pw, ph):
+    """Шаблон -> [(серый, маска)] вариантов под вырезку pw×ph (с кешем).
+
+    Шаблоны сняты с 3D-боковиной (выше плитки), поэтому масштабируем
+    по ширине с сохранением пропорций и перебираем вертикальные срезы.
+    """
+    key = (name, tbgr.shape[1], tbgr.shape[0], int(pw), int(ph))
+    hit = _MATCH_CACHE.get(key)
+    if hit is not None:
+        return hit
+    th = max(ph, int(round(tbgr.shape[0] * float(pw) / tbgr.shape[1])))
+    t = cv2.resize(tbgr, (pw, th), interpolation=cv2.INTER_AREA)
+    m8 = tmask if tmask.max() > 1 else (tmask * 255)
+    tm = cv2.resize(m8.astype(np.uint8), (pw, th),
+                    interpolation=cv2.INTER_NEAREST) > 127
+    tg = _gray(t)
+    variants = []
+    step = 1 if th <= ph + 3 else 2
+    for dy in range(0, th - ph + 1, step):
+        variants.append((tg[dy:dy + ph], tm[dy:dy + ph]))
+    if not variants:
+        variants = [(_gray(cv2.resize(tbgr, (pw, ph),
+                                      interpolation=cv2.INTER_AREA)),
+                     np.ones((ph, pw), bool))]
+    _MATCH_CACHE[key] = variants
+    return variants
+
+
 def _match(patch, known):
     pg = _gray(patch)
     pm = _build_mask(patch) > 0
     ph, pw = pg.shape
     scores = []
     for name, tbgr, tmask in known:
-        t = cv2.resize(tbgr, (pw, ph), interpolation=cv2.INTER_AREA)
-        m8 = tmask if tmask.max() > 1 else (tmask * 255)
-        tm = cv2.resize(m8.astype(np.uint8), (pw, ph),
-                        interpolation=cv2.INTER_NEAREST) > 127
-        scores.append((_masked_ncc(pg, _gray(t), tm & pm), name))
+        best = -1.0
+        for tg_s, tm_s in _scale_var(name, tbgr, tmask, pw, ph):
+            m = tm_s & pm
+            if int(m.sum()) < 40:
+                continue
+            v = _masked_ncc(pg, tg_s, m)
+            if v > best:
+                best = v
+        scores.append((best, name))
     if not scores:
         return -1.0, "?", -1.0
     scores.sort(key=lambda s: -s[0])
@@ -274,8 +310,11 @@ def main():
         patch = max(g, key=lambda t: t[1])[0]
         out = NEW_DIR / f"tile_{i:02d}.png"
         cv2.imwrite(str(out), _save_template(patch))
+        check = _match(patch, [(out.stem, patch, _build_mask(patch))])
+        verdict = "OK" if check[0] >= SELF_CHECK else "БРАК"
         zones = sorted(set(t[2] for t in g))
-        print(f"  {out.name}  (экземпляров: {len(g)}, зоны: {', '.join(zones)})")
+        print(f"  {out.name}  (экземпляров: {len(g)}, зоны: {', '.join(zones)}) "
+              f"самопроверка {check[0]:.2f} {verdict}")
     print(f"\nготово: {len(groups)} файлов в {NEW_DIR}")
     print("переименуйте по видам (ball.png, socks.png, ...) и перенесите в tpl/")
     return 0
