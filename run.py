@@ -1,123 +1,258 @@
 # -*- coding: utf-8 -*-
-"""Основной цикл: захват -> распознавание -> подсказка с подсветкой.
+"""Рабочий режим: кадр + отдельное окно подсказок (русский текст).
 
-Клавиши: d — подписи всех плиток, s — сохранить кадр scan.png, q — выход.
+Кадр: только пульсирующая подсветка предложенной пары.
+Панель: белое окно с чёрным текстом — действие, пара, счётчики,
+неопознанные плитки, список сомнительных видов.
+Текст рисуется через PIL системным шрифтом Windows (кириллица);
+если pillow не установлен — откат к латинскому транслиту (cv2).
+s — сохранить текущий кадр, q — выход.
 """
-
+import math
+import os
 import time
 
 import cv2
 import numpy as np
 
-import config
 import capture
 import vision
 import solver
+import config
+
+PANEL_W, PANEL_H = 520, 720
+MARGIN = 14
+
+_T = (0, 0, 0)          # основной текст
+_DIM = (110, 110, 110)  # вторичный
+_OK = (0, 110, 0)       # действие без проблем
+_WARN = (0, 0, 180)     # предупреждение
+_HDR = (150, 60, 0)     # заголовок панели
+_SEP = "-" * 34
+
+_FONT_CANDIDATES = [
+    "pt_sansregular.ttf",
+    "C:/Windows/Fonts/segoeui.ttf",
+    "C:/Windows/Fonts/arial.ttf",
+    "C:/Windows/Fonts/times.ttf",
+]
+_fonts = {}
+_pil_ok = None
+_fallback_warned = False
+
+_RU = {"а": "a", "б": "b", "в": "v", "г": "g", "д": "d", "е": "e", "ё": "e",
+       "ж": "zh", "з": "z", "и": "i", "й": "y", "к": "k", "л": "l", "м": "m",
+       "н": "n", "о": "o", "п": "p", "р": "r", "с": "s", "т": "t", "у": "u",
+       "ф": "f", "х": "h", "ц": "c", "ч": "ch", "ш": "sh", "щ": "sch",
+       "ъ": "", "ы": "y", "ь": "", "э": "e", "ю": "yu", "я": "ya"}
 
 
-def _cells(rect, cols):
-    x0, y0, x1, y1 = [int(v) for v in rect]
-    step = (x1 - x0) / max(1, cols)
-    cy = int((y0 + y1) / 2)
-    return [(int(x0 + step * (i + 0.5)), cy) for i in range(cols)]
-
-
-def _scan_game(frame, templates, half):
-    tray, tray_pos = [], []
-    if getattr(config, "TRAY_RECT", None):
-        for cx, cy in _cells(config.TRAY_RECT, config.TRAY_COLS):
-            if vision.is_empty_cell(frame, cx, cy, half):
-                tray.append(None)
-            else:
-                name, sc = vision.classify_cell(frame, cx, cy, half, templates)
-                tray.append(name if sc >= config.MATCH_THRESHOLD else None)
-            tray_pos.append((cx, cy))
-
-    decks, deck_pos = [], []
-    if getattr(config, "DECK_RECT", None):
-        for cx, cy in _cells(config.DECK_RECT, config.DECK_COLS):
-            if vision.is_empty_cell(frame, cx, cy, half):
-                decks.append(None)
-            else:
-                name, sc = vision.classify_cell(frame, cx, cy, half, templates)
-                decks.append(name if sc >= config.MATCH_THRESHOLD else None)
-            deck_pos.append((cx, cy))
-
-    board, board_pos = [], []
-    for p in (getattr(config, "BOARD", None) or []):
-        x, y, dim = int(p[0]), int(p[1]), bool(int(p[2]))
-        if not dim and vision.is_empty_cell(frame, x, y, half):
-            board.append((None, dim))
+def _ascii(txt):
+    out = []
+    for ch in str(txt):
+        lo = ch.lower()
+        if lo in _RU:
+            tr = _RU[lo]
+            out.append(tr.upper() if ch.isupper() and tr else tr)
+        elif ord(ch) < 128:
+            out.append(ch)
         else:
-            name, sc = vision.classify_cell(frame, x, y, half, templates)
-            board.append((name if sc >= config.MATCH_THRESHOLD else None, dim))
-        board_pos.append((x, y, dim))
-    return (tray, tray_pos), (decks, deck_pos), (board, board_pos)
+            out.append("?")
+    return "".join(out)
 
 
-def _idx_cells(sug, tray_pos, deck_pos, board_pos):
-    pts = []
-    for kind, i in sug.get("cells", []):
-        if kind == "tray" and i < len(tray_pos):
-            pts.append(tray_pos[i])
-        elif kind == "deck" and i < len(deck_pos):
-            pts.append(deck_pos[i])
-        elif kind == "board" and i < len(board_pos):
-            pts.append(board_pos[i][:2])
-    return pts
+def _wrap_ascii(text, limit):
+    words = str(text).split()
+    lines, cur = [], ""
+    for w in words:
+        cand = (cur + " " + w).strip()
+        if len(cand) > limit and cur:
+            lines.append(cur)
+            cur = w
+        else:
+            cur = cand
+    if cur:
+        lines.append(cur)
+    return lines or [""]
+
+
+def _pil():
+    global _pil_ok, _fallback_warned
+    if _pil_ok is None:
+        try:
+            import PIL  # noqa: F401
+            _pil_ok = True
+        except ImportError:
+            _pil_ok = False
+            if not _fallback_warned:
+                print("run: pillow не найден — панель на транслите. "
+                      "Установите: pip install pillow")
+                _fallback_warned = True
+    return _pil_ok
+
+
+def _size(scale):
+    return max(14, int(round(36 * scale)))
+
+
+def _font(px):
+    if px in _fonts:
+        return _fonts[px]
+    from PIL import ImageFont
+    f = None
+    for cand in _FONT_CANDIDATES:
+        try:
+            f = ImageFont.truetype(cand, px)
+            break
+        except Exception:
+            continue
+    _fonts[px] = f
+    return f
+
+
+def _wrap_px(draw, text, font, maxw):
+    words = str(text).split()
+    lines, cur = [], ""
+    for w in words:
+        cand = (cur + " " + w).strip()
+        if cur and draw.textlength(cand, font=font) > maxw:
+            lines.append(cur)
+            cur = w
+        else:
+            cur = cand
+    if cur:
+        lines.append(cur)
+    return lines or [""]
+
+
+def _panel_pil(lines):
+    from PIL import Image, ImageDraw
+    img = Image.new("RGB", (PANEL_W, PANEL_H), (255, 255, 255))
+    d = ImageDraw.Draw(img)
+    y = MARGIN + 4
+    overflow = False
+    for text, scale, color in lines:
+        px = _size(scale)
+        f = _font(px) or _font(_size(0.5))
+        if f is None:
+            return None
+        col = (color[2], color[1], color[0])
+        for row in _wrap_px(d, text, f, PANEL_W - 2 * MARGIN):
+            if y + px > PANEL_H - 10:
+                overflow = True
+                break
+            d.text((MARGIN, y), row, font=f, fill=col)
+            y += px + 5
+        if overflow:
+            break
+        y += 3
+    if overflow:
+        d.text((MARGIN, PANEL_H - 28), "...",
+               font=_font(_size(0.5)), fill=(120, 120, 120))
+    return cv2.cvtColor(np.asarray(img), cv2.COLOR_RGB2BGR)
+
+
+def _panel_cv(lines):
+    img = np.full((PANEL_H, PANEL_W, 3), 255, np.uint8)
+    y = MARGIN + 16
+    for text, scale, color in lines:
+        cv2.putText(img, _ascii(text), (MARGIN, y), cv2.FONT_HERSHEY_SIMPLEX,
+                    scale, color, 1 if scale < 0.52 else 2, cv2.LINE_AA)
+        y += 22
+        if y > PANEL_H - 12:
+            break
+    return img
+
+
+def _panel(lines):
+    if _pil():
+        img = _panel_pil(lines)
+        if img is not None:
+            return img
+    return _panel_cv(lines)
+
+
+def _panel_lines(sug, board, tray):
+    lines = [("ПОДСКАЗКА", 0.75, _HDR),
+             (_SEP, 0.5, _DIM),
+             (sug.get("action", "?"), 0.72,
+              _WARN if sug.get("unfair") else _OK)]
+    if sug.get("tiles"):
+        lines.append(("Пара:", 0.65, _T))
+        for t in sug["tiles"]:
+            lines.append(("  %s  (%d,%d)" % (t.get("name", "?"),
+                                             t.get("x", 0), t.get("y", 0)),
+                          0.65, _T))
+    lines.append((_SEP, 0.5, _DIM))
+    unk = [b for b in board if b[0] == "?"]
+    lines.append(("Поле: %d    Лоток: %d" % (len(board), len(tray)), 0.65, _T))
+    if unk:
+        coords = " ".join("(%d,%d)" % (b[1], b[2]) for b in unk)
+        lines.append(("Неопознано: %d" % len(unk), 0.65, _WARN))
+        for row in _wrap_ascii(coords, 38):
+            lines.append(("  " + row, 0.5, _DIM))
+    else:
+        lines.append(("Неопознано: 0", 0.65, _OK))
+    if sug.get("unfair"):
+        lines.append(("Сомнительно:", 0.7, _WARN))
+        for nm, c in sug["unfair"]:
+            lines.append(("  %s (%d)" % (nm, c), 0.65, _WARN))
+    lines.append((_SEP, 0.5, _DIM))
+    lines.append(("s — сохранить кадр    q — выход", 0.5, _DIM))
+    return lines
+
+
+def _scaled(frame, maxside=900):
+    h, w = frame.shape[:2]
+    s = min(1.0, float(maxside) / max(h, w))
+    if s < 1.0:
+        return cv2.resize(frame, (int(w * s), int(h * s))), s
+    return frame.copy(), 1.0
 
 
 def main():
-    templates = vision.load_templates()
-    if not templates:
-        raise SystemExit("tpl/ пуст — сначала python setup.py grab")
-    half = int(getattr(config, "HALF", 32))
-    show_labels = False
-    print("run: d - podpisi, s - kadr, q - vyhod")
+    frame = capture.grab_frame()
+    if frame is None:
+        print("run: кадр не получен — проверьте python capture.py")
+        return
+    cv2.namedWindow("run")
+    cv2.namedWindow("hints")
+    print("run: s — сохранить кадр, q — выход")
+    n = 0
     while True:
-        t0 = time.time()
-        frame = capture.grab_frame(getattr(config, "ADB_SERIAL", ""))
-        (tray, tray_pos), (decks, deck_pos), (board, board_pos) = \
-            _scan_game(frame, templates, half)
+        frame = capture.grab_frame()
+        if frame is None:
+            time.sleep(0.2)
+            continue
+        board = vision.scan_board(frame)
+        tray = vision.scan_tray(frame)
+        try:
+            decks = vision.scan_decks(frame)
+        except Exception:
+            decks = []
         sug = solver.suggest(tray, decks, board)
 
-        # фон-затемнение и подсветка
-        overlay = frame.copy()
-        m = np.zeros(frame.shape[:2], np.uint8)
-        phase = 0.5 + 0.5 * np.sin(time.time() * 4)
-        alpha = int(120 * phase)
-        color = (0, 255, 0)
-        for x, y in _idx_cells(sug, tray_pos, deck_pos, board_pos):
-            cv2.rectangle(m, (x - half, y - half), (x + half, y + half), 255, 3)
-            cv2.rectangle(m, (x - half + 3, y - half + 3),
-                          (x + half - 3, y + half - 3), 255, int(2 + 3 * phase))
-        frame[m > 0] = color
-
-        for (x, y, dim) in board_pos:
-            cv2.circle(frame, (x, y), 4, (0, 140, 255) if dim else (0, 255, 0), 1)
-            if show_labels:
-                i = board_pos.index((x, y, dim))
-                n = board[i][0] or "?"
-                cv2.putText(frame, n, (x - 20, y + half + 14),
-                            cv2.FONT_HERSHEY_SIMPLEX, 0.4, (255, 255, 255), 1)
-
-        bar = " | ".join("%s(%d)" % (k, v) for k, v in sorted(sug["counts"].items()))
-        cv2.rectangle(frame, (0, frame.shape[0] - 60), (frame.shape[1], frame.shape[0]), (0, 0, 0), -1)
-        cv2.putText(frame, sug["text"], (10, frame.shape[0] - 38),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 120), 2)
-        unfair = ", ".join("%s(%d)" % (n, c) for n, c in sug.get("unfair", []))
-        cv2.putText(frame, "UNFAIR? " + unfair, (10, frame.shape[0] - 14),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 200, 255), 1)
-
-        cv2.putText(frame, "scan %.2fs" % (time.time() - t0), (frame.shape[1] - 130, 24),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.5, (200, 200, 200), 1)
-        cv2.imshow("run", frame)
-        k = cv2.waitKey(400) & 0xFF
-        if k == ord("d"):
-            show_labels = not show_labels
-        elif k == ord("s"):
-            cv2.imwrite("scan.png", frame)
-            print("сохранено scan.png")
-        elif k in (27, ord("q")):
+        disp, s = _scaled(frame)
+        pulse = 0.5 + 0.5 * abs(math.sin(time.time() * 3))
+        for t in sug["tiles"]:
+            cx, cy = int(t["x"] * s), int(t["y"] * s)
+            col = (0, int(90 + 140 * pulse), int(255 - 90 * pulse))
+            cv2.rectangle(disp, (cx - config.HALF - 3, cy - config.HALF - 3),
+                          (cx + config.HALF + 3, cy + config.HALF + 3),
+                          col, 3)
+        cv2.imshow("run", disp)
+        cv2.moveWindow("run", 0, 0)
+        cv2.imshow("hints", _panel(_panel_lines(sug, board, tray)))
+        cv2.moveWindow("hints", disp.shape[1] + 20, 0)
+        k = cv2.waitKey(60) & 0xFF
+        if k == ord("q"):
             break
+        elif k == ord("s"):
+            fn = "run_frame_%d.png" % n
+            cv2.imwrite(fn, frame)
+            n += 1
     cv2.destroyAllWindows()
+
+
+if __name__ == "__main__":
+    main()

@@ -1,73 +1,61 @@
 # -*- coding: utf-8 -*-
-"""Точка входа: python setup.py [calib | run | debug | grab]"""
-
+"""Пусковой модуль: python setup.py [calib|run|grab|debug]."""
 import os
+import shutil
 import sys
 
 
 def ensure_config():
-    global config
+    """Импортирует config; при порче откладывает его в config_broken_N.py
+    и создаёт чистый из _default_config.py."""
     try:
         import config
         return config
-    except SyntaxError as e:
-        print("config.py повреждён (%s). Сохраняю копию и создаю заново." % e)
-        if os.path.exists("config.py"):
-            os.replace("config.py", "config_broken.py")
-        from _default_config import write_default
-        write_default()
-        import config
-        return config
-
-
-def ensure_serial(config):
-    if getattr(config, "ADB_SERIAL", ""):
-        return
-    try:
-        import capture
-        serial = capture.find_serial()
-    except Exception:
-        serial = ""
-    if serial:
-        print("adb-устройство: " + serial)
-        config.ADB_SERIAL = serial
-    else:
-        print("adb не найден — будет использован захват mss (окно ПК).")
-
-
-def frame_check(config):
-    import cv2
-    import capture
-    frame = capture.grab_frame(getattr(config, "ADB_SERIAL", ""))
-    cv2.imwrite("frame_check.png", frame)
-    print("пробный кадр сохранён: frame_check.png (%dx%d)" %
-          (frame.shape[1], frame.shape[0]))
+    except Exception as e:
+        print("config не читается (%s)" % e)
+        here = os.path.dirname(os.path.abspath(__file__))
+        broken = os.path.join(here, "config_broken.py")
+        i = 1
+        while os.path.exists(broken):
+            broken = os.path.join(here, "config_broken_%d.py" % i)
+            i += 1
+        path = os.path.join(here, "config.py")
+        if os.path.exists(path):
+            shutil.move(path, broken)
+            print("старый config сохранён как %s" % os.path.basename(broken))
+        src = os.path.join(here, "_default_config.py")
+        shutil.copyfile(src, path)
+        import importlib
+        import config as fresh
+        importlib.reload(fresh)
+        print("создан чистый config.py")
+        return fresh
 
 
 def main():
-    config = ensure_config()
     cmd = sys.argv[1] if len(sys.argv) > 1 else ""
+    if not cmd:
+        print("использование: python setup.py calib | run | grab | debug")
+        return
+    cfg = ensure_config()
     if cmd == "calib":
         import calibrate
         calibrate.main()
     elif cmd == "run":
         import run
         run.main()
-    elif cmd == "debug":
-        import debug_scan
-        debug_scan.main()
     elif cmd == "grab":
         import grab_templates
         grab_templates.main()
+    elif cmd == "autocal":
+        import autocal
+        autocal.main()
+    elif cmd == "debug":
+        import debug_scan
+        debug_scan.main()
     else:
-        print("режимы: python setup.py calib | run | debug | grab")
-        print("без аргумента: проверка окружения")
-        ensure_serial(config)
-        try:
-            frame_check(config)
-        except Exception as e:
-            print("захват не удался: %s" % e)
-            print("проверьте adb devices или запустите игру в окне для mss")
+        print("неизвестная команда: %s" % cmd)
+        print("использование: python setup.py calib | run | grab | debug")
 
 
 if __name__ == "__main__":

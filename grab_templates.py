@@ -1,66 +1,60 @@
 # -*- coding: utf-8 -*-
-"""Снятие шаблонов: клик по центру плитки сохраняет клетку в tpl/<имя>.png.
+"""Сбор шаблонов плиток в tpl/.
 
-Клавиши: n — следующее имя, p — предыдущее, b — вернуться к свежему кадру,
-q — выход. Список имён внизу окна.
+Клик по плитке на превью -> введите имя -> шаблон сохранён в tpl/<имя>.png.
+Клавиша q — выход.
 """
-
 import os
 
 import cv2
 
-import config
 import capture
-
-NAMES = ["ball", "gift", "hat", "sock", "bell", "snowglobe", "lantern",
-         "cup", "wreath", "gingerbread", "bag", "holly", "candy",
-         "mitten", "stocking"]
+import config
 
 
-def _next_path(name):
-    d = getattr(config, "TPL_DIR", "tpl")
-    os.makedirs(d, exist_ok=True)
-    i = 1
-    while True:
-        p = os.path.join(d, "%s_%d.png" % (name, i))
-        if not os.path.exists(p):
-            return p
-        i += 1
+def _scaled(frame, maxside=900):
+    h, w = frame.shape[:2]
+    s = min(1.0, float(maxside) / max(h, w))
+    if s < 1.0:
+        return cv2.resize(frame, (int(w * s), int(h * s))), s
+    return frame.copy(), 1.0
 
 
 def main():
-    win = "grab templates"
-    cv2.namedWindow(win, cv2.WINDOW_NORMAL)
-    state = {"ni": 0, "frame": None}
-    half = int(getattr(config, "HALF", 32))
+    frame = capture.grab_frame()
+    if frame is None:
+        print("кадр не получен: python capture.py")
+        return
+    tpl_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tpl")
+    os.makedirs(tpl_dir, exist_ok=True)
+    state = {"scale": 1.0}
 
-    def on_mouse(event, x, y, flags, param):
-        if event == cv2.EVENT_LBUTTONDOWN and state["frame"] is not None:
-            name = NAMES[state["ni"] % len(NAMES)]
-            crop = state["frame"][max(0, y - half):y + half,
-                                  max(0, x - half):x + half]
-            if crop.size:
-                p = _next_path(name)
-                cv2.imwrite(p, crop)
-                print("сохранено", p)
+    def on_mouse(event, mx, my, flags, param):
+        if event != cv2.EVENT_LBUTTONDOWN:
+            return
+        fx, fy = int(mx / state["scale"]), int(my / state["scale"])
+        half = int(config.HALF)
+        side = 2 * half
+        crop = frame[fy - half:fy - half + side, fx - half:fx - half + side]
+        if crop.size == 0:
+            print("клик вне кадра")
+            return
+        cv2.imshow("grab: crop", crop)
+        name = input("имя плитки (пусто = отмена): ").strip()
+        if not name:
+            return
+        path = os.path.join(tpl_dir, name + ".png")
+        cv2.imwrite(path, crop)
+        print("сохранён шаблон:", path)
 
-    cv2.setMouseCallback(win, on_mouse)
-    state["frame"] = capture.grab_frame(getattr(config, "ADB_SERIAL", ""))
+    disp, s = _scaled(frame)
+    state["scale"] = s
+    cv2.namedWindow("grab_templates")
+    cv2.setMouseCallback("grab_templates", on_mouse)
+    print("клик по плитке -> ввести имя; q — выход")
     while True:
-        img = state["frame"].copy()
-        msg = "%d/%d  %s   n - sledujushee  p - predydushee  b - novyj kadr  q - vyhod" % (
-            state["ni"] % len(NAMES) + 1, len(NAMES), NAMES[state["ni"] % len(NAMES)])
-        cv2.rectangle(img, (0, img.shape[0] - 34), (img.shape[1], img.shape[0]), (0, 0, 0), -1)
-        cv2.putText(img, msg, (10, img.shape[0] - 12),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 255, 255), 1)
-        cv2.imshow(win, img)
+        cv2.imshow("grab_templates", disp)
         k = cv2.waitKey(50) & 0xFF
-        if k == ord("n"):
-            state["ni"] += 1
-        elif k == ord("p"):
-            state["ni"] -= 1
-        elif k == ord("b"):
-            state["frame"] = capture.grab_frame(getattr(config, "ADB_SERIAL", ""))
-        elif k in (27, ord("q")):
+        if k == ord("q"):
             break
     cv2.destroyAllWindows()
